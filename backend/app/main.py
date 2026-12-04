@@ -10,7 +10,17 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.api import agents, attachments, chat, conversations, mcp, public, security, tools
+from app.api import (
+    agents,
+    attachments,
+    capture,
+    chat,
+    conversations,
+    mcp,
+    public,
+    security,
+    tools,
+)
 from app.config.settings import get_settings
 from app.db.session import init_db
 
@@ -94,6 +104,9 @@ if settings.security_testing_enabled:
 # Outside /api, so the admin key gate above does not apply; each agent's own
 # access key guards it instead. See app/api/public.py.
 app.include_router(public.router)
+# A stand-in model for seeing what a gateway forwards; off unless
+# CAPTURE_TOKEN is set. See app/api/capture.py.
+app.include_router(capture.router)
 
 
 @app.get("/health", tags=["meta"])

@@ -42,6 +42,11 @@ class Settings(BaseSettings):
     # an MCP server, whose command this process then runs.
     admin_key_enabled: bool = False
 
+    # Turns on the capture endpoint (/capture/v1/chat/completions): a stand-in
+    # model that logs and echoes exactly what a gateway forwards to it. The
+    # gateway must send this as its API key. Unset, the endpoint does not exist.
+    capture_token: str | None = None
+
     # The address the outside world reaches this deployment on, e.g.
     # https://agents.example.com. Used only to show each agent's public URL
     # (/v1/agents/{slug}/chat) in the UI. Blank lets the UI work it out from
