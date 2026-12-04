@@ -29,6 +29,7 @@ from app.services.llm.base import (
     ToolCall,
     ToolSpec,
 )
+from app.services import model_log
 from app.services.llm.schemas import sanitize_for_openai
 
 logger = logging.getLogger(__name__)
@@ -80,6 +81,9 @@ class OpenAIProvider(BaseLLMProvider):
 
     #: None means the SDK's own default endpoint.
     base_url: str | None = None
+    #: (agent id, agent name) when the runtime wants this provider's calls in
+    #: the Model logs view; None records nothing.
+    log_context: tuple[str, str] | None = None
 
     def __init__(self, api_key: str | None) -> None:
         self._api_key = api_key
@@ -193,6 +197,27 @@ class OpenAIProvider(BaseLLMProvider):
         return kwargs
 
     async def _create(self, client, kwargs: dict, **extra):
+        """Call the API, recording the request for the Model logs view."""
+        if self.log_context is None:
+            return await self._send(client, kwargs, **extra)
+        call_id = model_log.record_sent(
+            *self.log_context,
+            kwargs.get("model", ""),
+            kwargs.get("messages", []),
+            kwargs.get("tools"),
+        )
+        try:
+            result = await self._send(client, kwargs, **extra)
+        except Exception as exc:
+            text = str(exc)
+            if self._api_key:
+                text = text.replace(self._api_key, "[redacted]")
+            model_log.record_result(call_id, text)
+            raise
+        model_log.record_result(call_id, None)
+        return result
+
+    async def _send(self, client, kwargs: dict, **extra):
         """Call the API, retrying once if tools and reasoning conflict."""
         try:
             return await client.chat.completions.create(**kwargs, **extra)

@@ -253,3 +253,28 @@ export interface PendingMessage {
   content: string;
   toolCalls: ToolCall[];
 }
+
+/** One message as the Model logs view shows it. */
+export interface LoggedMessage {
+  role: string;
+  content: string;
+  tool_calls?: unknown[];
+  tool_call_id?: string;
+}
+
+/** One request to an agent's model: as this app sent it, and as it reached
+ *  the model (known only when the gateway routes through the capture URL). */
+export interface ModelCall {
+  id: string;
+  created_at: string;
+  agent_id: string | null;
+  agent_name: string;
+  model: string;
+  tools: string[];
+  status: "pending" | "ok" | "error";
+  error: string | null;
+  sent_messages: LoggedMessage[] | null;
+  received_messages: LoggedMessage[] | null;
+  received_model: string | null;
+  received_at: string | null;
+}

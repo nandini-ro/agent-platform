@@ -117,6 +117,8 @@ class AgentRuntime:
         self.provider = get_provider(
             agent.provider, api_key=self._api_key, base_url=agent.base_url
         )
+        # Every request this agent makes shows in the Model logs view.
+        self.provider.log_context = (agent.id, agent.name)
         self.tools = tool_registry or default_tool_registry
         self.mcp = mcp_manager or default_mcp_manager
         # qualified tool name -> (server, discovered tool), filled by _load_tools

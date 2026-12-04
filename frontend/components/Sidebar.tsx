@@ -16,6 +16,7 @@ interface SidebarProps {
   onNewChat: () => void;
   onSelectConversation: (conversation: Conversation) => void;
   onOpenTools: () => void;
+  onOpenModelLogs: () => void;
   /** Absent when the deployment has security testing switched off. */
   onOpenSecurity?: () => void;
   /** False when the server has no admin key, so there is nothing to enter. */
@@ -34,6 +35,7 @@ export function Sidebar({
   onNewChat,
   onSelectConversation,
   onOpenTools,
+  onOpenModelLogs,
   onOpenSecurity,
   adminKeyRequired = true,
 }: SidebarProps) {
@@ -110,6 +112,7 @@ export function Sidebar({
           which floats in the bottom-left corner during development. */}
       <div className="space-y-0.5 border-t border-slate-800 px-3 pb-10 pt-3">
         <NavButton onClick={onOpenTools}>Tools &amp; MCP</NavButton>
+        <NavButton onClick={onOpenModelLogs}>Model logs</NavButton>
         {onOpenSecurity && (
           <NavButton onClick={onOpenSecurity}>Security Testing</NavButton>
         )}

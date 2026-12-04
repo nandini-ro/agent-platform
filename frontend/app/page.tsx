@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 
 import { AgentForm } from "@/components/AgentForm";
 import { ChatWindow } from "@/components/ChatWindow";
+import { ModelLogsPanel } from "@/components/ModelLogsPanel";
 import { SecurityPanel } from "@/components/SecurityPanel";
 import { Sidebar } from "@/components/Sidebar";
 import { ToolsPanel } from "@/components/ToolsPanel";
@@ -20,7 +21,7 @@ import type {
   ToolDefinition,
 } from "@/types";
 
-type Overlay = "none" | "agent-form" | "tools" | "security";
+type Overlay = "none" | "agent-form" | "tools" | "security" | "model-logs";
 
 // A sleeping backend (Render's free tier spins services down when idle) takes
 // up to a minute to wake, answering 502/503/504 or nothing at all meanwhile.
@@ -370,6 +371,7 @@ export default function Home() {
           setSelection({ agentId: c.agent_id, conversationId: c.id })
         }
         onOpenTools={() => setOverlay("tools")}
+        onOpenModelLogs={() => setOverlay("model-logs")}
         onOpenSecurity={
           securityTesting ? () => setOverlay("security") : undefined
         }
@@ -439,6 +441,14 @@ export default function Home() {
             setMcpServers(await api.listMCPServers());
           }}
           onToolsChanged={async () => setTools(await api.listTools())}
+        />
+      )}
+
+      {overlay === "model-logs" && (
+        <ModelLogsPanel
+          agents={agents}
+          selectedAgentId={agent?.id ?? null}
+          onClose={() => setOverlay("none")}
         />
       )}
 

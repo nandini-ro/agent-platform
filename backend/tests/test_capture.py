@@ -53,3 +53,11 @@ def test_it_streams_when_asked(client, capture_on):
     assert events[-1] == "[DONE]"
     first = json.loads(events[0])["choices"][0]["delta"]["content"]
     assert "[system] You are a travel assistant." in first
+
+
+def test_a_capture_with_no_matching_call_is_still_logged(client, capture_on):
+    client.delete("/api/model-calls")
+    client.post(URL, json=BODY, headers=AUTH)
+    [call] = client.get("/api/model-calls").json()
+    assert call["sent_messages"] is None
+    assert call["received_messages"][1]["content"] == "My card is [MASKED]. Book Paris."

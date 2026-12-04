@@ -25,6 +25,7 @@ from fastapi import APIRouter, Header, HTTPException, Request, status
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.config.settings import get_settings
+from app.services import model_log
 
 logger = logging.getLogger(__name__)
 
@@ -100,6 +101,9 @@ async def chat_completions(
         tools,
         "\n".join(line[:_LOG_LIMIT] for line in seen.splitlines()),
     )
+
+    # Shown next to the call it came from in the Model logs view.
+    model_log.record_received(body)
 
     reply = "Received by the model:\n" + seen
     model = body.get("model") or "capture"

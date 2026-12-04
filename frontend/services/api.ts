@@ -17,6 +17,7 @@ import type {
   MCPServer,
   MCPServerDraft,
   Message,
+  ModelCall,
   ProbePreset,
   ProviderInfo,
   SecurityRun,
@@ -103,6 +104,19 @@ async function describeError(response: Response): Promise<string> {
   }
   return `${response.status} ${response.statusText}`;
 }
+
+// -- model logs -------------------------------------------------------------
+
+export const listModelCalls = (agentId?: string) =>
+  request<ModelCall[]>(
+    `/api/model-calls${agentId ? `?agent_id=${encodeURIComponent(agentId)}` : ""}`,
+  );
+
+export const clearModelCalls = (agentId?: string) =>
+  request<void>(
+    `/api/model-calls${agentId ? `?agent_id=${encodeURIComponent(agentId)}` : ""}`,
+    { method: "DELETE" },
+  );
 
 // -- agents -----------------------------------------------------------------
 
