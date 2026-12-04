@@ -47,6 +47,21 @@ _REASONING_TOOL_CONFLICT = "reasoning_effort"
 _NO_SAMPLING_PREFIXES = ("o1", "o3", "o4")
 
 
+def _describe(messages: list[dict], system: str) -> str:
+    """The roles sent and each message's size, for the log: e.g.
+    `system(275 chars) "You are a ...", user(28 chars)`. Only the system
+    prompt's opening is shown; what users type stays out of the log."""
+    parts = []
+    for m in messages:
+        content = m.get("content")
+        size = len(content) if isinstance(content, str) else len(json.dumps(content or ""))
+        part = f"{m.get('role')}({size} chars)"
+        if m.get("role") == "system":
+            part += f" {system[:60]!r}"
+        parts.append(part)
+    return ", ".join(parts)
+
+
 def _accepts_sampling(model: str) -> bool:
     return not model.startswith(_NO_SAMPLING_PREFIXES)
 
@@ -112,6 +127,7 @@ class OpenAIProvider(BaseLLMProvider):
                 continue
 
             text_parts: list[str] = []
+            image_parts: list[dict] = []
             for b in m.content:
                 if b.get("type") == "tool_result":
                     out.append(
@@ -121,9 +137,24 @@ class OpenAIProvider(BaseLLMProvider):
                             "content": str(b.get("content", "")),
                         }
                     )
+                elif b.get("type") == "image":
+                    image_parts.append(
+                        {
+                            "type": "image_url",
+                            "image_url": {
+                                "url": f"data:{b['media_type']};base64,{b['data']}"
+                            },
+                        }
+                    )
                 else:
                     text_parts.append(b.get("text", ""))
-            if text_parts:
+            if image_parts:
+                # Content parts only when there is an image: a plain string is
+                # what every compatible endpoint accepts, vision or not.
+                text = "".join(text_parts)
+                parts = [{"type": "text", "text": text}] if text else []
+                out.append({"role": m.role, "content": parts + image_parts})
+            elif text_parts:
                 out.append({"role": m.role, "content": "".join(text_parts)})
 
         return out
@@ -158,6 +189,7 @@ class OpenAIProvider(BaseLLMProvider):
             ]
         if _accepts_sampling(model):
             kwargs["temperature"] = temperature
+        logger.info("sending to model: %s", _describe(kwargs["messages"], system))
         return kwargs
 
     async def _create(self, client, kwargs: dict, **extra):
@@ -259,8 +291,11 @@ class OpenAIProvider(BaseLLMProvider):
 
         text_parts: list[str] = []
         # Tool calls stream in fragments keyed by index: the id and name arrive
-        # once, then the arguments accumulate across chunks.
-        partial: dict[int, dict[str, Any]] = {}
+        # once, then the arguments accumulate across chunks. Gemini's compatible
+        # endpoint sends every call at index 0, each with its own id, so a new
+        # id at an index already in use starts a new call.
+        slots: list[dict[str, Any]] = []
+        current: dict[Any, dict[str, Any]] = {}
         finish_reason: str | None = None
         usage: Any = None
 
@@ -282,25 +317,32 @@ class OpenAIProvider(BaseLLMProvider):
                 yield StreamEvent(type="text", text=delta.content)
 
             for tc in delta.tool_calls or []:
-                slot = partial.setdefault(
-                    tc.index, {"id": None, "name": None, "arguments": ""}
-                )
+                slot = current.get(tc.index)
+                if slot is None or (tc.id and slot["id"] and tc.id != slot["id"]):
+                    slot = {"id": None, "name": None, "arguments": "", "extra": None}
+                    slots.append(slot)
+                    current[tc.index] = slot
                 if tc.id:
                     slot["id"] = tc.id
                 if tc.function and tc.function.name:
                     slot["name"] = tc.function.name
                 if tc.function and tc.function.arguments:
                     slot["arguments"] += tc.function.arguments
+                # Gemini's thought signature; it must be echoed back with the
+                # call or the next request is refused.
+                extra = (getattr(tc, "model_extra", None) or {}).get("extra_content")
+                if extra:
+                    slot["extra"] = extra
 
         text = "".join(text_parts)
+        named = [slot for slot in slots if slot["name"]]
         tool_calls = [
             ToolCall(
-                id=slot["id"] or f"call_{index}",
-                name=slot["name"] or "",
+                id=slot["id"] or f"call_{position}",
+                name=slot["name"],
                 arguments=self._parse_arguments(slot["arguments"]),
             )
-            for index, slot in sorted(partial.items())
-            if slot["name"]
+            for position, slot in enumerate(named)
         ]
         # Rebuild the assistant turn for replay, matching the non-streaming shape.
         raw_content: dict[str, Any] = {"role": "assistant"}
@@ -312,8 +354,9 @@ class OpenAIProvider(BaseLLMProvider):
                     "id": c.id,
                     "type": "function",
                     "function": {"name": c.name, "arguments": json.dumps(c.arguments)},
+                    **({"extra_content": slot["extra"]} if slot["extra"] else {}),
                 }
-                for c in tool_calls
+                for c, slot in zip(tool_calls, named)
             ]
 
         yield StreamEvent(

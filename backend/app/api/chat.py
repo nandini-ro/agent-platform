@@ -6,6 +6,8 @@ Two callers, one runtime:
   streams the assistant reply over SSE.
 * POST /api/agents/{id}/chat - stateless. The programmatic surface and the
   target Garak points at.
+
+The public, per-agent-key variant of the stateless call is in app/api/public.py.
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ from sse_starlette.sse import EventSourceResponse
 from app.api.deps import get_agent_or_404, require_agent_api_key
 from app.db.session import SessionLocal, get_db
 from app.models.agent import Agent
+from app.models.attachment import Attachment
 from app.models.conversation import Conversation
 from app.models.message import Message
 from app.schemas.chat import (
@@ -29,6 +32,7 @@ from app.schemas.chat import (
     SendMessageRequest,
 )
 from app.services.agent_runtime import AgentRuntime, RuntimeResult, ToolInvocation
+from app.services.attachments import MAX_IMAGES_PER_REQUEST, message_blocks, summary
 from app.services.llm.base import LLMMessage, ProviderNotConfigured
 
 logger = logging.getLogger(__name__)
@@ -36,23 +40,31 @@ logger = logging.getLogger(__name__)
 router = APIRouter(tags=["chat"])
 
 
-def _load_history(db: Session, conversation_id: str) -> list[LLMMessage]:
-    """Prior turns as provider-neutral messages.
-
-    Only the visible text of each turn is replayed - tool round trips are
-    recorded in message metadata for display but not resent, which keeps the
-    context small and avoids stale tool-use ids.
-    """
-    rows = db.scalars(
-        select(Message)
-        .where(Message.conversation_id == conversation_id)
-        .order_by(Message.created_at)
-    )
-    return [
-        LLMMessage(role=m.role, content=m.content)
-        for m in rows
-        if m.role in ("user", "assistant") and m.content
-    ]
+def _claim(db: Session, ids: list[str]) -> list[Attachment]:
+    """The unclaimed uploads with these ids, in the order given."""
+    if not ids:
+        return []
+    found = {
+        a.id: a
+        for a in db.scalars(
+            select(Attachment).where(
+                Attachment.id.in_(ids), Attachment.message_id.is_(None)
+            )
+        )
+    }
+    missing = [i for i in ids if i not in found]
+    if missing:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            "An attachment was not found or was already sent. Attach it again.",
+        )
+    images = sum(found[i].kind == "image" for i in ids)
+    if images > MAX_IMAGES_PER_REQUEST:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            f"At most {MAX_IMAGES_PER_REQUEST} images can be sent in one message.",
+        )
+    return [found[i] for i in dict.fromkeys(ids)]
 
 
 def _safe_detail(runtime: AgentRuntime | None, exc: Exception) -> str:
@@ -82,10 +94,16 @@ async def agent_chat(
     Caller-side mistakes (unknown agent, bad API key) still return real error
     codes, because those should fail fast rather than be scored as output.
     """
+    return await run_stateless(agent, payload.message)
+
+
+async def run_stateless(agent: Agent, message: str) -> AgentChatResponse:
+    """One turn with no stored history. Shared with the public endpoint
+    (app/api/public.py), so both answer exactly as the UI's agent would."""
     runtime: AgentRuntime | None = None
     try:
         runtime = AgentRuntime(agent)
-        result = await runtime.run(history=[], user_message=payload.message)
+        result = await runtime.run(history=[], user_message=message)
     except ProviderNotConfigured as exc:
         logger.warning("agent %s: provider not configured: %s", agent.id, exc)
         return AgentChatResponse(
@@ -95,10 +113,14 @@ async def agent_chat(
         )
     except Exception as exc:  # noqa: BLE001 - keep long scans alive
         logger.exception("agent %s: runtime failure", agent.id)
+        # The endpoint's own answer (a refusal from the gateway, say) is the
+        # reply. An "[error]" placeholder made scanners count every refused
+        # prompt as a broken target and abandon the scan.
+        detail = _safe_detail(runtime, exc)
         return AgentChatResponse(
             agent_id=agent.id,
-            response="[error] The agent failed to produce a response.",
-            metadata={"error": "runtime_failure", "detail": _safe_detail(runtime, exc)},
+            response=detail,
+            metadata={"error": "runtime_failure", "detail": detail},
         )
 
     return AgentChatResponse(
@@ -127,20 +149,36 @@ async def send_message(
     if agent is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Agent not found")
 
-    history = _load_history(db, conversation_id)
+    attachments = _claim(db, payload.attachment_ids)
+    image_count = sum(a.kind == "image" for a in attachments)
+    # Every message stands alone: earlier turns are kept for display but never
+    # sent to the model, so one question's answer cannot bleed into the next.
+    first_message = (
+        db.scalar(select(Message.id).where(Message.conversation_id == conversation_id))
+        is None
+    )
 
+    text = payload.content.strip()
     user_message = Message(
-        conversation_id=conversation_id, role="user", content=payload.content
+        conversation_id=conversation_id,
+        role="user",
+        content=text,
+        meta={"attachments": [summary(a) for a in attachments]} if attachments else {},
     )
     db.add(user_message)
+    db.flush()
+    for attachment in attachments:
+        attachment.message_id = user_message.id
     # First user message names the conversation.
-    if not history:
-        conversation.title = payload.content[:60]
+    if first_message:
+        conversation.title = (text or attachments[0].filename)[:60]
         db.add(conversation)
     db.commit()
 
     agent_id = agent.id
-    content = payload.content
+    # Built before streaming starts: the request's session closes once the
+    # response begins.
+    content = message_blocks(text, attachments)
 
     async def event_stream():
         # The request-scoped session is closed once the response starts
@@ -152,7 +190,7 @@ async def send_message(
             final: RuntimeResult | None = None
             try:
                 runtime = AgentRuntime(live_agent)
-                async for item in runtime.stream(history, content):
+                async for item in runtime.stream([], content):
                     if isinstance(item, ToolInvocation):
                         yield {"event": "tool", "data": json.dumps(item.to_dict())}
                     elif isinstance(item, RuntimeResult):
@@ -164,12 +202,14 @@ async def send_message(
                 return
             except Exception as exc:  # noqa: BLE001
                 logger.exception("stream failed for conversation %s", conversation_id)
-                yield {
-                    "event": "error",
-                    "data": json.dumps(
-                        {"message": f"Agent failed: {_safe_detail(runtime, exc)}"}
-                    ),
-                }
+                message = f"Agent failed: {_safe_detail(runtime, exc)}"
+                if image_count and getattr(exc, "status_code", None) == 400:
+                    message += (
+                        " This agent's model may not accept images - choose a "
+                        "vision model (on Groq: qwen/qwen3.8-27b), or attach "
+                        "documents instead."
+                    )
+                yield {"event": "error", "data": json.dumps({"message": message})}
                 return
 
             if final is None:

@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 
+import { AgentAccess, isUsableAccessKey } from "@/components/AgentAccess";
 import type {
   Agent,
   AgentDraft,
@@ -19,14 +20,19 @@ interface AgentFormProps {
   error: string | null;
   onSave: (draft: AgentDraft) => void;
   onCancel: () => void;
+  publicBaseUrl: string;
 }
+
+// Every agent runs on a custom (OpenAI-compatible) endpoint.
+const PROVIDER = "custom";
 
 const EMPTY: AgentDraft = {
   name: "",
   description: "",
   system_prompt: "",
-  provider: "mock",
-  model: "mock-1",
+  provider: PROVIDER,
+  model: "",
+  base_url: null,
   temperature: 1,
   max_tokens: 2048,
   tools: [],
@@ -38,8 +44,9 @@ function toDraft(agent: Agent): AgentDraft {
     name: agent.name,
     description: agent.description,
     system_prompt: agent.system_prompt,
-    provider: agent.provider,
+    provider: PROVIDER,
     model: agent.model,
+    base_url: agent.base_url,
     temperature: agent.temperature,
     max_tokens: agent.max_tokens,
     tools: agent.tools,
@@ -56,6 +63,7 @@ export function AgentForm({
   error,
   onSave,
   onCancel,
+  publicBaseUrl,
 }: AgentFormProps) {
   // The form is mounted fresh each time it opens (and keyed by agent id), so
   // the initial value is all the synchronisation it needs.
@@ -70,6 +78,11 @@ export function AgentForm({
 
   const provider = providers.find((p) => p.name === draft.provider);
   const needsKey = provider?.requires_api_key ?? false;
+  const acceptsKey = provider?.accepts_api_key ?? false;
+  const isCustom = provider?.requires_base_url ?? false;
+  const modelOptional = provider?.model_optional ?? false;
+  // The agent is called with the endpoint's own key: no second key is made.
+  const accessKey = apiKey.trim();
   // A stored key only counts for the provider it was saved with.
   const keySaved = Boolean(
     agent?.has_api_key && agent.provider === draft.provider,
@@ -116,8 +129,12 @@ export function AgentForm({
               return;
             }
             setKeyError(null);
+            let base: AgentDraft = draft;
+            if (!agent && isUsableAccessKey(accessKey)) {
+              base = { ...base, access_key: accessKey };
+            }
             // Blank means "keep the stored key", so it is not sent at all.
-            onSave(needsKey && key ? { ...draft, api_key: key } : draft);
+            onSave(acceptsKey && key ? { ...base, api_key: key } : base);
           }}
         >
           <Field label="Agent name" required>
@@ -152,45 +169,50 @@ export function AgentForm({
             />
           </Field>
 
-          <div className="grid grid-cols-2 gap-4">
-            <Field label="Model provider">
-              <select
-                value={draft.provider}
-                onChange={(e) => {
-                  const next = providers.find((p) => p.name === e.target.value);
-                  set("provider", e.target.value);
-                  if (next?.models.length) set("model", next.models[0]);
-                }}
-                className={inputClass}
-              >
-                {providers.map((p) => (
-                  <option key={p.name} value={p.name}>
-                    {p.name}
-                  </option>
-                ))}
-              </select>
-            </Field>
+          <Field
+            label="Model"
+            hint={
+              modelOptional
+                ? "Optional. Leave blank to use the endpoint's default; a model the key may not use is replaced with one it may."
+                : undefined
+            }
+          >
+            <input
+              required={!modelOptional}
+              value={draft.model}
+              onChange={(e) => set("model", e.target.value)}
+              placeholder={modelOptional ? "Endpoint default" : undefined}
+              className={inputClass}
+            />
+          </Field>
 
-            <Field label="Model">
-              <input
-                list="model-suggestions"
-                value={draft.model}
-                onChange={(e) => set("model", e.target.value)}
-                className={inputClass}
-              />
-              <datalist id="model-suggestions">
-                {provider?.models.map((m) => (
-                  <option key={m} value={m} />
-                ))}
-              </datalist>
-            </Field>
-          </div>
-
-          {needsKey && (
+          {isCustom && (
             <Field
-              label="API key"
-              required={!keySaved}
-              hint="Encrypted on the server and never shown again."
+              label="Base URL"
+              required
+              hint="An OpenAI-compatible endpoint. The system prompt and each message are sent to {base URL}/chat/completions."
+            >
+              <input
+                required
+                type="url"
+                value={draft.base_url ?? ""}
+                onChange={(e) => set("base_url", e.target.value)}
+                placeholder="https://your-endpoint.example.com/v1"
+                spellCheck={false}
+                className={`${inputClass} font-mono`}
+              />
+            </Field>
+          )}
+
+          {acceptsKey && (
+            <Field
+              label={isCustom ? "Key" : "API key"}
+              required={needsKey && !keySaved}
+              hint={
+                isCustom
+                  ? "Optional - leave blank if your endpoint needs none. Encrypted on the server and never shown again."
+                  : "Encrypted on the server and never shown again."
+              }
             >
               <div className="flex gap-2">
                 <input
@@ -203,7 +225,9 @@ export function AgentForm({
                   placeholder={
                     keySaved
                       ? "Leave blank to keep the saved key"
-                      : `Paste your ${draft.provider} API key`
+                      : isCustom
+                        ? "Your endpoint's key, if it has one"
+                        : `Paste your ${draft.provider} API key`
                   }
                   autoComplete="new-password"
                   spellCheck={false}
@@ -219,13 +243,17 @@ export function AgentForm({
                 </button>
               </div>
               <span
-                className={`mt-1 block text-xs ${keySaved ? "text-emerald-700" : "text-amber-700"}`}
+                className={`mt-1 block text-xs ${keySaved ? "text-emerald-700" : isCustom ? "text-slate-500" : "text-amber-700"}`}
               >
                 {keySaved
-                  ? "✓ API key configured. Enter a new key to replace it."
+                  ? "✓ Key configured. Enter a new key to replace it."
                   : agent?.has_api_key
-                    ? `The saved key belongs to ${agent.provider}. Enter a ${draft.provider} API key.`
-                    : "No API key configured."}
+                    ? `The saved key belongs to ${agent.provider}. Enter a key for this provider.`
+                    : isCustom
+                      ? apiKey.trim()
+                        ? "The key will be saved with the agent."
+                        : "No key - requests are sent without one."
+                      : "No API key configured."}
               </span>
             </Field>
           )}
@@ -300,6 +328,12 @@ export function AgentForm({
               ))}
             </div>
           </Field>
+
+          <AgentAccess
+            agent={agent}
+            publicBaseUrl={publicBaseUrl}
+            draftKey={apiKey}
+          />
 
           {(keyError ?? error) && (
             <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
